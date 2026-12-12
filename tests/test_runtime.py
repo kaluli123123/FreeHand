@@ -286,6 +286,46 @@ def test_invalid_transcript_json_keeps_the_previous_context(tmp_path):
     assert meta(h)["status"] == "done"
 
 
+def test_rejected_edit_keeps_the_new_message_and_attachment(tmp_path):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            items = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
+            requests.append(items)
+            if any(i.get("call_id") == "orphan" for i in items):
+                error = {"code": "validation_error",
+                         "message": "No tool call found for function call output with call_id orphan."}
+                reply(self, 400, {"error": error})
+            else:
+                reply(self, 200, {"status": "completed", "output": [say("ok")],
+                                  "usage": {"input_tokens": 10, "output_tokens": 1}})
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, stream=False)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("first") == ("replied", "ok")
+        orphan = {"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}
+        (h / "transcript.json").write_text(json.dumps({"items": [*transcript(h), orphan]}))
+        image = mod.image_part(b"\x89PNG\r\n\x1a\npicture")
+        assert agent.submit("next", [image]) == ("replied", "ok")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(requests) == 3 and orphan in requests[1]
+    for items in (requests[1], requests[2], transcript(h)):
+        users = [i["content"] for i in items if i.get("role") == "user"]
+        assert users == [[{"type": "input_text", "text": "first"}], [{"type": "input_text", "text": "next"}, image]]
+    assert orphan not in requests[2] and orphan not in transcript(h)
+
+
 @pytest.mark.parametrize("rejection", ["http-400", "response.failed", "error"])
 @pytest.mark.parametrize("resume", [False, True], ids=["same-run", "resumed-edit"])
 def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, rejection, resume):
@@ -341,6 +381,12 @@ def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, r
     assert result.returncode == 0, result.stderr
     assert len(requests) == 3
     assert requests[2]["input"][0] == requests[0]["input"][0]
+    if not resume:
+        completed = [i for i in requests[1]["input"] if i.get("call_id") == "call_bash_1"]
+        assert [i["type"] for i in completed] == ["function_call", "function_call_output"]
+        assert [i for i in requests[2]["input"] if i.get("call_id") == "call_bash_1"] == completed
+        saved = [i for i in transcript(h) if i.get("call_id") == "call_bash_1"]
+        assert saved == [{**completed[0], "id": "fc_bash_1"}, completed[1]]
     assert not any(i.get("call_id") == "orphan" for i in transcript(h))
     assert any("last accepted transcript was restored" in t for t in developer_texts(requests[2]["input"]))
     assert meta(h)["status"] == "done" and meta(h)["model_calls"] == 2

@@ -719,6 +719,7 @@ class Agent:
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
+        self._edit_tail: list[dict[str, Any]] = []  # current turn items outside the provisional edit
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
@@ -946,6 +947,7 @@ class Agent:
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
         self.edited_pending = False
+        self._edit_tail.clear()
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
@@ -1033,6 +1035,8 @@ class Agent:
         before = self.saved_len
         old = self.items[:before]
         self.trace.edit(self.meta["turn"], when, old, items)
+        if not self.edited_pending:
+            self._edit_tail = tail
         self.items = items + tail
         self.transcript_sha = sha(raw)
         self.edited_pending = True
@@ -1081,6 +1085,7 @@ class Agent:
             return False
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        self._edit_tail.clear()
         p = self.h / "transcript.json"
         if p.exists():
             raw = p.read_bytes()
@@ -1649,6 +1654,12 @@ class Agent:
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
+    def _append_user(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
+        item = self.provider.user([{"type": "input_text", "text": text}, *(images or [])])
+        self.items.append(item)
+        if self.edited_pending:
+            self._edit_tail.append(item)
+
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
         Raises SessionBusy while another Freehand process runs a turn of this session."""
@@ -1656,7 +1667,7 @@ class Agent:
         with self._session_lock():
             self.sync()
             self.load_transcript_if_edited(when="between turns")
-            self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
+            self._append_user(text)
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
 
@@ -1673,7 +1684,7 @@ class Agent:
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self._append_user(text, images)
                 self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
                 self.save_transcript()
@@ -1721,7 +1732,7 @@ class Agent:
             self.load_transcript_if_edited()
             self.flush_notes()
             for text, images in self.take_pending():
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
+                self._append_user(text, images)
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
             m["turn"] += 1
@@ -1753,6 +1764,8 @@ class Agent:
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
                     self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                    self.items.extend(self._edit_tail)
+                    self._edit_tail.clear()
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
@@ -1802,6 +1815,7 @@ class Agent:
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
             self.edited_pending = False      # the API accepted what we sent
+            self._edit_tail.clear()
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
             self.account(resp)
