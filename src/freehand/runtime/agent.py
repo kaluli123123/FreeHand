@@ -1694,6 +1694,8 @@ class Agent:
                 self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
                 self.save_transcript()
+                if self.edited_pending:
+                    self.save_meta()
                 status, summary = self.run_turn(interactive=True)
             except (Cancelled, KeyboardInterrupt):
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
@@ -1737,8 +1739,13 @@ class Agent:
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
-            for text, images in self.take_pending():
+            pending = self.take_pending()
+            for text, images in pending:
                 self._append_user(text, images)
+            if pending and self.edited_pending:
+                self.save_transcript()
+                self.save_meta()
+            for text, images in pending:
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
             m["turn"] += 1

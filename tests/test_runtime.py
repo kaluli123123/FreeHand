@@ -318,7 +318,11 @@ def test_rejected_edit_keeps_the_new_message_and_attachment(tmp_path, resume):
         (h / "transcript.json").write_text(json.dumps({"items": [*transcript(h), orphan]}))
         image = mod.image_part(b"\x89PNG\r\n\x1a\npicture")
         if resume:
+            agent.queue_message("queued", [image])
             assert agent.submit("next", [image])[0] == "error"
+            assert requests[-1][-1]["content"] == [{"type": "input_text", "text": "queued"}, image]
+            agent = mod.Agent(h)
+            agent.start()
             agent.add_user_context("context before restart")
             agent = mod.Agent(h)
             agent.start()
@@ -332,6 +336,7 @@ def test_rejected_edit_keeps_the_new_message_and_attachment(tmp_path, resume):
     assert len(requests) == (4 if resume else 3) and orphan in requests[-2]
     expected = [[{"type": "input_text", "text": "first"}], [{"type": "input_text", "text": "next"}, image]]
     if resume:
+        expected.append([{"type": "input_text", "text": "queued"}, image])
         expected.extend([[{"type": "input_text", "text": text}] for text in ("context before restart", "again")])
     for items in (requests[-2], requests[-1], transcript(h)):
         assert [i["content"] for i in items if i.get("role") == "user"] == expected
