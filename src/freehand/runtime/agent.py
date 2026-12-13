@@ -1003,6 +1003,10 @@ class Agent:
 
     def save_transcript(self, good: bool = True) -> None:
         self.meta["transcript_edit_pending"] = self.edited_pending
+        if self.edited_pending and self._edit_tail:
+            self.meta["transcript_edit_tail"] = self._edit_tail.copy()
+        else:
+            self.meta.pop("transcript_edit_tail", None)
         raw = write_json(self.h / "transcript.json", {"items": self.items})
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
@@ -1085,7 +1089,7 @@ class Agent:
             return False
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
-        self._edit_tail.clear()
+        self._edit_tail = list(meta.get("transcript_edit_tail", ())) if self.edited_pending else []
         p = self.h / "transcript.json"
         if p.exists():
             raw = p.read_bytes()
@@ -1670,6 +1674,8 @@ class Agent:
             self._append_user(text)
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
+            if self.edited_pending:
+                self.save_meta()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
