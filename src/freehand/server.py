@@ -24,7 +24,6 @@ import os
 import queue
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,10 +34,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
+from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, ui, usercommands,
+                      workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, osutil, providers
 from freehand.runtime.agent import plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -64,7 +64,7 @@ PING_S = 15.0                  # a comment line this often keeps an idle event s
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
 TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 BODY_MAX = 64_000_000          # a message may carry a few images
-IMAGE_MAX = 4_000_000          # what the terminal interface accepts for one image
+IMAGE_MAX = attachments.OUTPUT_MAX       # prepared attachments and local file previews
 FILES_MAX = 20000              # files looked through for an @ mention
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
@@ -212,10 +212,16 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
         apps = {"code": "Visual Studio Code", "cursor": "Cursor", "windsurf": "Windsurf", "zed": "Zed"}
         # GUI installations on macOS need not install the optional shell command.
         args = ["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin" else [editor, str(path)]
+        if sys.platform == "win32":
+            try:
+                args = workbench.windows_editor_command(editor, path)
+            except workbench.WorkbenchError as exc:
+                raise ApiError(exc.status, str(exc)) from None
     elif sys.platform == "darwin":
         args = ["/usr/bin/open", *({"reveal": ["-R"], "preview": ["-a", "Preview"]}.get(action, [])), target]
     elif sys.platform == "win32":
-        args = ["explorer.exe", "/select,", str(path)]
+        # One argument, as Explorer reads it: after "/select, " with a space it opens the Documents folder instead.
+        args = f'explorer.exe /select,"{path}"'
     else:
         args = ["xdg-open", str(path.parent) if action == "reveal" else target]
     try:
@@ -225,7 +231,8 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
         # Paths are absolute, separate argv entries: spaces, quotes and shell syntax are just filename characters.
         result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=10)
-        if result.returncode:
+        # Explorer hands the request to the running shell and exits with 1 whether or not the window opened.
+        if result.returncode and not (sys.platform == "win32" and action == "reveal"):
             raise ApiError(409, "The system could not open this file. Check that a suitable application is installed.")
     except (OSError, subprocess.TimeoutExpired):
         raise ApiError(409, "The system could not open this file. Use Download or Copy path instead.") from None
@@ -374,7 +381,7 @@ class Hub:
         its session.json, as its title is."""
         c = self.controller(sid)
         path = c.dir / "session.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(osutil.read_text(path))
         if on:
             data[name] = True
         else:
@@ -457,9 +464,13 @@ class Hub:
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
+                "image_input_max": attachments.INPUT_MAX, "image_max_bytes": attachments.budget(fresh),
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
                 "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
                 "connection": fresh.get("connection_id") or "current",
+                # An open conversation can still use a different connection from the new-session default.
+                "connection_names": {cid: profile["name"] for cid, profile in settings.get("connections", {}).items()
+                                     if isinstance(profile, dict) and isinstance(profile.get("name"), str)},
                 "projects": projects, "projects_total": total, "pinned": pinned,
                 "trust": session.trust(cwd) if cwd else None, "project": session.project_key(cwd) if cwd else None,
                 "efforts": session.model_efforts(fresh), "default_efforts": list(ui.EFFORTS),
@@ -662,11 +673,16 @@ class Hub:
         """Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted."""
         c = self.controller(sid)
         c.idle()
+        c._wait_snapshot()  # a completed text reply can still be writing to the directory about to move
         if c.locked_elsewhere():
             raise ApiError(409, "This session is working in another process. Stop it before deleting it.")
         owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
         if any(t.process.poll() is None for t in owned):
             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
+        try:
+            session.trash(c.dir)  # another process may still be finishing a checkpoint
+        except RuntimeError as exc:
+            raise ApiError(409, str(exc)) from None
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
@@ -674,14 +690,6 @@ class Hub:
         c.suggestions.cancel()
         with self.lock:
             self.controllers.pop(sid, None)
-        trash = auth.home() / "trash"
-        trash.mkdir(parents=True, exist_ok=True)
-        target = trash / sid
-        if target.exists():
-            target = trash / f"{sid}-{int(time.time())}"
-        # Write the timestamp before the session becomes visible to gc.
-        (c.dir / session.TRASHED_AT).touch()
-        shutil.move(str(c.dir), str(target))
 
     def files(self, cwd: Path, q: str) -> list[str]:
         """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""
@@ -696,7 +704,7 @@ class Hub:
             names = []
             for root, dirs, found in os.walk(cwd):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
-                names += [os.path.relpath(os.path.join(root, f), cwd) for f in found]
+                names += [os.path.relpath(os.path.join(root, f), cwd).replace(os.sep, "/") for f in found]  # as git
                 if len(names) > FILES_MAX:
                     break
         q = q.lower()
@@ -960,7 +968,20 @@ class Handler(BaseHTTPRequestHandler):
                                  for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
-            self.json({"state": c.state(), "history": history(c.dir),
+            mode = query.get("history")
+            before = query.get("before", "") if mode in ("recent", "sent") else ""
+            if before or mode == "sent":
+                if not re.fullmatch(r"[0-9]{1,12}:[0-9]{1,20}", before):
+                    raise ApiError(400, "Invalid history cursor.")
+                page = c.history_index.page(c.dir, before, sent_only=mode == "sent")
+            else:
+                page = c.opening_history(recent=mode == "recent")
+            if page is None:
+                raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.", "history_changed")
+            if before:
+                self.json(page)
+                return
+            self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
         elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):
@@ -1058,22 +1079,32 @@ class Handler(BaseHTTPRequestHandler):
             c.listeners.append(inbox.put)
             hello_seq = c.seq
         try:
+            pending: list[dict[str, Any]] = [
+                {"type": "hello", "resumed": missed is not None, "seq": hello_seq}, *(missed or []),
+            ]
+            if after is not None and missed is None:
+                # Subscribe first: even if more than a buffer of events arrives while we read, none can escape.
+                snapshot = c.opening_history(recent=True)
+                if snapshot is None:
+                    raise ApiError(409, "Conversation changed. Reopen it to see new messages.", "history_changed")
+                hello_seq = snapshot["seq"]
+                pending[0].update(snapshot=snapshot, seq=hello_seq)
+                del snapshot  # don't keep a history page alive for the lifetime of the connection
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            pending: list[dict[str, Any]] = [
-                {"type": "hello", "state": c.state(), "resumed": missed is not None, "seq": hello_seq},
-                *(missed or []),
-            ]
+            pending[0]["state"] = c.state()
             while True:
                 if pending:
                     event: dict[str, Any] | None = pending.pop(0)
                 else:
                     try:
                         event = inbox.get(timeout=PING_S)
+                        if event["seq"] <= hello_seq:  # already included in the replacement snapshot
+                            continue
                     except queue.Empty:
                         event = None
                 if event:
@@ -1090,12 +1121,30 @@ class Handler(BaseHTTPRequestHandler):
                 if inbox.put in c.listeners:
                     c.listeners.remove(inbox.put)
 
+    def _discard_refused_body(self) -> None:
+        # Closing with pending input can reset the socket on Windows before the client receives the 403.
+        # Reply first, then discard a bounded amount without parsing it or waiting for a slow sender.
+        try:
+            left = min(int(self.headers.get("Content-Length", "0")), 64 * 1024)
+            deadline = time.monotonic() + 0.25
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(left)
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except (OSError, ValueError):
+            pass  # Invalid length, timeout or peer already gone. This connection will not be reused.
+
     def do_POST(self) -> None:
         self.hub.active = time.time()
         if not self.allowed(changing=True):
-            # the body is not read: the connection cannot carry another request, which would start inside it
             self.close_connection = True
             self.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
+            self._discard_refused_body()
             return
         try:
             self.json(self.post([p for p in urllib.parse.urlsplit(self.path).path.split("/") if p], self.body()))
