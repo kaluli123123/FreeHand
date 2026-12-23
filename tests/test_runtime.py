@@ -343,6 +343,47 @@ def test_rejected_edit_keeps_the_new_message_and_attachment(tmp_path, resume):
     assert orphan not in requests[-1] and orphan not in transcript(h)
 
 
+def test_rejected_edit_does_not_bring_back_a_rewound_message(tmp_path):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            items = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
+            requests.append(items)
+            if len(requests) == 2:
+                reply(self, 401, {"error": {"message": "Authentication failed"}})
+            elif any(i.get("call_id") == "orphan" for i in items):
+                reply(self, 400, {"error": {"message": "No tool call found for function call output"}})
+            else:
+                reply(self, 200, {"status": "completed", "output": [say("ok")],
+                                  "usage": {"input_tokens": 10, "output_tokens": 1}})
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, stream=False)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        assert agent.submit("first") == ("replied", "ok")
+        orphan = {"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}
+        (h / "transcript.json").write_text(json.dumps({"items": [*transcript(h), orphan]}))
+        agent.add_user_context("kept")
+        before = len(agent.items)
+        assert agent.submit("rewound")[0] == "error"
+        agent.cut_items(before)
+        agent.save_transcript()
+        agent.save_meta()
+        assert agent.submit("again") == ("replied", "ok")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    texts = [i["content"][0]["text"] for i in requests[-1] if i.get("role") == "user"]
+    assert texts == ["first", "kept", "again"]
+
+
 @pytest.mark.parametrize("rejection", ["http-400", "response.failed", "error"])
 @pytest.mark.parametrize("resume", [False, True], ids=["same-run", "resumed-edit"])
 def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, rejection, resume):
