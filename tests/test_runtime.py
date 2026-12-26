@@ -316,11 +316,17 @@ def test_rejected_edit_keeps_the_new_message_and_attachment(tmp_path, resume):
         assert agent.submit("first") == ("replied", "ok")
         orphan = {"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}
         (h / "transcript.json").write_text(json.dumps({"items": [*transcript(h), orphan]}))
-        image = mod.image_part(b"\x89PNG\r\n\x1a\npicture")
+        from test_anthropic_images import PNG
+        image = mod.image_part(PNG)
+        snapshot = {**image, "image_url": "freehand-image:" + mod.sha(PNG)}
         if resume:
             agent.queue_message("queued", [image])
             assert agent.submit("next", [image])[0] == "error"
             assert requests[-1][-1]["content"] == [{"type": "input_text", "text": "queued"}, image]
+            meta = (h / ".state" / "meta.json").read_text()
+            assert "data:image/" not in meta
+            tail = json.loads(meta)["transcript_edit_tail"]
+            assert [item["content"][-1] for item in tail if item.get("role") == "user"] == [snapshot, snapshot]
             agent = mod.Agent(h)
             agent.start()
             agent.add_user_context("context before restart")
@@ -338,8 +344,10 @@ def test_rejected_edit_keeps_the_new_message_and_attachment(tmp_path, resume):
     if resume:
         expected.append([{"type": "input_text", "text": "queued"}, image])
         expected.extend([[{"type": "input_text", "text": text}] for text in ("context before restart", "again")])
-    for items in (requests[-2], requests[-1], transcript(h)):
+    for items in requests[-2:]:
         assert [i["content"] for i in items if i.get("role") == "user"] == expected
+    stored = [[snapshot if part == image else part for part in content] for content in expected]
+    assert [i["content"] for i in transcript(h) if i.get("role") == "user"] == stored
     assert orphan not in requests[-1] and orphan not in transcript(h)
 
 

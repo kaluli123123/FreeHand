@@ -1869,6 +1869,9 @@ class Agent:
 
     def _append_user(self, text: str, images: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         item = self.provider.user([{"type": "input_text", "text": text}, *(images or [])])
+        if self.edited_pending and images:
+            # The recovery tail and the transcript must share the snapshot, not the inline attachment.
+            item = _images.capture(self, pending=item)[0]
         self.items.append(item)
         if self.edited_pending:
             self._edit_tail.append(item)
