@@ -2316,7 +2316,7 @@ class Interactive:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
         if "conversation" in what and cut is not None:
-            self.agent.items = self.agent.items[:cut]
+            self.agent.cut_items(cut)
             self.agent.save_transcript()
             self.questions.clear()
             self.agent.journal("rewind", users=pick)
